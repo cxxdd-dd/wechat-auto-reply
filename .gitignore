@@ -1,0 +1,17 @@
+# 运行时数据与个人配置（不要提交）
+data/
+config.json
+wechatauto_logs/
+*.log
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地临时/调试产物
+tests/*.png
+tests/*.bmp
+tools/_*.py
+*.mp4
+~$*
+.DS_Store
+Thumbs.db

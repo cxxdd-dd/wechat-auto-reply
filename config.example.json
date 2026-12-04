@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "enabled": true,
+  "llm": {
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key": "",
+    "model": "deepseek-chat",
+    "temperature": 0.8,
+    "max_tokens": 300,
+    "timeout": 30
+  },
+  "personality": {
+    "preset": "温柔体贴",
+    "custom": ""
+  },
+  "format": {
+    "max_chars": 120,
+    "allow_emoji": true,
+    "max_bubbles": 1,
+    "style_hint": ""
+  },
+  "forbidden": {
+    "phrases": [
+      "我是机器人",
+      "我是AI",
+      "我是人工智能",
+      "作为一个AI",
+      "语言模型",
+      "AI助手"
+    ],
+    "max_retries": 1
+  },
+  "whitelist": {
+    "friends": {}
+  },
+  "todo": {
+    "enabled": true,
+    "use_llm": true,
+    "groups": {},
+    "max_items": 300,
+    "keep_days": 30,
+    "keywords": []
+  },
+  "control": {
+    "stop_phrase": "你可以退下了",
+    "resume_after_minutes": 30,
+    "manual_takeover": true,
+    "manual_takeover_minutes": 30
+  },
+  "reply": {
+    "min_delay_seconds": 2.0,
+    "max_delay_seconds": 8.0,
+    "coalesce_seconds": 1.5,
+    "per_chat_min_interval_seconds": 60.0,
+    "max_replies_per_hour": 20,
+    "context_messages": 12,
+    "only_text": true,
+    "skip_startup_backlog": true,
+    "test_mode": false
+  },
+  "wechat": {
+    "use_uia": true,
+    "typing_min_interval": 0.06,
+    "typing_max_interval": 0.18,
+    "restore_window_state": true
+  },
+  "app": {
+    "log_level": "INFO",
+    "start_minimized": true
+  }
+}

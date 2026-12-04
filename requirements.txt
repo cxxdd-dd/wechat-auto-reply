@@ -1,0 +1,27 @@
+# 微信自动回复插件 - Python 依赖
+# 安装（国内网络建议用清华源）：
+#   pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+#
+# 已在 Windows 11 + Python 3.12.10 环境验证过的版本（见注释）。
+
+uiautomation==2.0.29
+pywin32==312
+cryptography==50.0.2
+zstandard==0.25.0
+psutil==7.2.2
+colorama==0.4.6
+numpy==2.5.3
+openai==3.59.0
+pystray==0.19.5
+pillow==12.3.0
+pyperclip==1.11.0
+
+# 可选：微信 OCR 兜底路线（当前版本未启用，保留以便后续扩展）
+# winrt-runtime==4.2.1
+# winrt-Windows.Media.Ocr==10.0.28000.2957
+# winrt-Windows.Graphics.Imaging==10.0.28000.2957
+# winrt-Windows.Storage==10.0.28000.2957
+# winrt-Windows.Storage.Streams==10.0.28000.2957
+# winrt-Windows.Foundation==10.0.28000.2957
+# winrt-Windows.Foundation.Collections==10.0.28000.2957
+# winrt-Windows.Globalization==10.0.28000.2957
