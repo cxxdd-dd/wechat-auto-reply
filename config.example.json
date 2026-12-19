@@ -14,7 +14,7 @@
     "custom": ""
   },
   "format": {
-    "max_chars": 120,
+    "max_chars": 50,
     "allow_emoji": true,
     "max_bubbles": 1,
     "style_hint": ""
@@ -58,6 +58,10 @@
     "skip_startup_backlog": true,
     "test_mode": false
   },
+  "stickers": {
+    "enabled": true,
+    "chance": 0.7
+  },
   "wechat": {
     "use_uia": true,
     "typing_min_interval": 0.06,
@@ -66,6 +70,7 @@
   },
   "app": {
     "log_level": "INFO",
-    "start_minimized": true
+    "start_minimized": true,
+    "theme": "dark"
   }
 }

@@ -19,6 +19,8 @@ CONFIG_PATH = PROJECT_ROOT / "config.json"
 STATE_PATH = DATA_DIR / "state.json"
 SENT_LOG_PATH = DATA_DIR / "sent_history.json"
 LOCK_PATH = DATA_DIR / "plugin.lock"
+STICKER_DIR = PROJECT_ROOT / "表情包"
+STICKER_META_PATH = STICKER_DIR / "表情说明.json"
 
 _BOOTSTRAPPED = False
 

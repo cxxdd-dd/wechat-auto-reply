@@ -178,6 +178,17 @@ def test_llm() -> None:
           appconfig.PERSONALITY_PRESETS[cfg["personality"]["preset"]][:8] in system)
     user = llm.build_user_prompt([("friend", "在吗")], [("friend", "忙不忙")])
     check("用户提示词含历史", "在吗" in user and "忙不忙" in user)
+    check("用户提示词也强调简短", "尽量简短" in user)
+    default_cfg = make_cfg()
+    check("默认每条字数上限收短为 50", default_cfg["format"]["max_chars"] == 50,
+          repr(default_cfg["format"]["max_chars"]))
+    short_system = llm.build_system_prompt(default_cfg)
+    check("提示词要求短回复、不写小作文",
+          "不写小作文" in short_system and "10~30" in short_system
+          and "不要长篇讲道理" in short_system)
+    check("提示词最高原则要求说话少而短", "最高原则：说话要少、要短" in short_system)
+    check("提示词声明性格设定字数说法以更短要求为准",
+          "以本条更短的要求为准" in short_system)
 
     # 禁语重试：第一次返回命中禁语，第二次返回正常
     class StubClient:
@@ -404,12 +415,24 @@ def test_account_switches() -> None:
     hit = [a for a in (status.get("accounts") or []) if a.get("account") == acc]
     check("状态里显示该账号已单独暂停",
           bool(hit) and hit[0].get("paused") is True, repr(hit))
+    connected_count = len([a for a in (status.get("accounts") or []) if a.get("connected")])
+    check("全部已连接账号单独暂停时汇总为已暂停",
+          connected_count > 0 and status.get("accounts_paused_count") == connected_count
+          and status.get("accounts_all_paused") is True,
+          repr({k: status.get(k) for k in
+                ("accounts_paused_count", "accounts_all_paused")}))
 
     c._handle_message(u, msg, cfg, account=acc)
     check("账号单独暂停时不入队", u not in c._pending)
 
     c.resume_account(acc)
     check("账号恢复后状态为假", c.account_paused(acc) is False)
+    recovered = c.get_status()
+    check("恢复后账号级暂停汇总清零",
+          recovered.get("accounts_paused_count") == 0
+          and recovered.get("accounts_all_paused") is False,
+          repr({k: recovered.get(k) for k in
+                ("accounts_paused_count", "accounts_all_paused")}))
     c._handle_message(u, msg, cfg, account=acc)
     check("账号恢复后正常入队", u in c._pending)
 

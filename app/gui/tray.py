@@ -27,6 +27,14 @@ from typing import Any, Callable, Dict, Optional
 
 from PIL import Image, ImageDraw
 
+from .pause_view import (
+    PAUSE_KIND_ALL_ACCOUNTS,
+    accounts_paused_count,
+    connected_accounts,
+    is_effectively_paused,
+    pause_kind,
+)
+
 try:  # pystray 属于可选运行依赖：导入失败时界面仍可启动，只是没有托盘
     import pystray
 except Exception as _exc:  # pragma: no cover - 正常情况下不会走到
@@ -60,12 +68,18 @@ def _status_state(status: Any) -> str:
     """根据状态字典判断托盘图标应该用哪种颜色。"""
     if not isinstance(status, dict):
         return "disabled"
-    if status.get("paused"):
+    kind = pause_kind(status)
+    # 全局暂停优先（与旧行为一致：即使同时被停用也显示暂停色）
+    if kind == "global":
         return "paused"
     if not status.get("enabled", True):
         return "disabled"
     if not status.get("running", False):
         return "disabled"
+    # 后台线程在跑、没有全局暂停，但所有已连接账号都被单独暂停：
+    # 实际不会回复任何消息，托盘不能再亮「运行中」绿灯。
+    if kind == PAUSE_KIND_ALL_ACCOUNTS:
+        return "paused"
     if status.get("wechat_ok") is False:
         return "disabled"
     return "running"
@@ -74,13 +88,29 @@ def _status_state(status: Any) -> str:
 def _tooltip_for(status: Any) -> str:
     status = status if isinstance(status, dict) else {}
     state = _status_state(status)
-    label = {"running": "运行中", "paused": "已暂停", "disabled": "未启用"}.get(state, "未启用")
+    kind = pause_kind(status)
+    if state == "paused" and kind == PAUSE_KIND_ALL_ACCOUNTS:
+        label = "已暂停（全部账号单独暂停）"
+    else:
+        label = {"running": "运行中", "paused": "已暂停", "disabled": "未启用"}.get(state, "未启用")
     parts = ["{} · {}".format(ICON_TITLE, label)]
     if status.get("wechat_ok"):
         nickname = str(status.get("self_nickname") or "").strip()
         parts.append("微信已连接" + ("（{}）".format(nickname) if nickname else ""))
     else:
         parts.append("微信未连接")
+    # 有账号被单独暂停时（含全部暂停），优先在提示里列出各账号状态，
+    # 避免「运行中」掩盖跳过原因；放在白名单/待回复之前，防止长昵称把状态挤出长度上限。
+    connected = connected_accounts(status)
+    paused_count = accounts_paused_count(status)
+    if paused_count > 0 and connected:
+        pieces = []
+        for item in connected[:4]:
+            name = str(item.get("nickname") or item.get("label") or item.get("account") or "").strip()
+            if name:
+                pieces.append("{}已暂停".format(name) if item.get("paused") else "{}运行中".format(name))
+        if pieces:
+            parts.append("、".join(pieces))
     try:
         whitelist_count = int(status.get("whitelist_count") or 0)
     except (TypeError, ValueError):
@@ -283,7 +313,8 @@ class TrayHandle:
         )
 
     def _toggle_text(self, item: Any = None) -> str:
-        if self._status().get("paused"):
+        # 全局暂停或「全部账号单独暂停」都视为有效暂停，菜单提供一键恢复。
+        if is_effectively_paused(self._status()):
             return "恢复自动回复"
         return "暂停自动回复"
 

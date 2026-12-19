@@ -21,6 +21,7 @@
                   per_chat_min_interval_seconds, max_replies_per_hour,
                   context_messages, only_text, skip_startup_backlog,
                   test_mode},
+  "stickers":    {enabled, chance},      # 自动回复时从本地「表情包」文件夹挑一张图片直接发送
   "wechat":      {use_uia, typing_min_interval, typing_max_interval,
                   restore_window_state},
   "app":         {log_level, start_minimized},
@@ -68,7 +69,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "custom": "",
     },
     "format": {
-        "max_chars": 120,
+        "max_chars": 50,
         "allow_emoji": True,
         "max_bubbles": 1,
         "style_hint": "",
@@ -108,6 +109,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "skip_startup_backlog": True,
         "test_mode": False,
     },
+    "stickers": {
+        "enabled": True,
+        "chance": 0.7,
+    },
     "wechat": {
         "use_uia": True,
         "typing_min_interval": 0.06,
@@ -117,6 +122,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "app": {
         "log_level": "INFO",
         "start_minimized": True,
+        "theme": "dark",
     },
 }
 
@@ -188,7 +194,7 @@ def normalize_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     per["custom"] = _as_str(per.get("custom")).strip()
 
     fmt = cfg["format"]
-    fmt["max_chars"] = _as_int(fmt.get("max_chars"), 120, 1, 2000)
+    fmt["max_chars"] = _as_int(fmt.get("max_chars"), 50, 1, 2000)
     fmt["allow_emoji"] = _as_bool(fmt.get("allow_emoji"), True)
     fmt["max_bubbles"] = _as_int(fmt.get("max_bubbles"), 1, 1, 6)
     fmt["style_hint"] = _as_str(fmt.get("style_hint")).strip()
@@ -272,6 +278,13 @@ def normalize_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     rep["skip_startup_backlog"] = _as_bool(rep.get("skip_startup_backlog"), True)
     rep["test_mode"] = _as_bool(rep.get("test_mode"), False)
 
+    st = cfg.get("stickers")
+    if not isinstance(st, dict):
+        st = {}
+    cfg["stickers"] = st
+    st["enabled"] = _as_bool(st.get("enabled"), True)
+    st["chance"] = _as_float(st.get("chance"), 0.7, 0.0, 1.0)
+
     wx = cfg["wechat"]
     wx["use_uia"] = _as_bool(wx.get("use_uia"), True)
     wx["typing_min_interval"] = _as_float(wx.get("typing_min_interval"), 0.06, 0.01, 2.0)
@@ -284,6 +297,8 @@ def normalize_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     level = _as_str(app.get("log_level"), "INFO").upper()
     app["log_level"] = level if level in ("DEBUG", "INFO", "WARNING", "ERROR") else "INFO"
     app["start_minimized"] = _as_bool(app.get("start_minimized"), True)
+    theme = _as_str(app.get("theme"), "dark").lower()
+    app["theme"] = theme if theme in ("dark", "light") else "dark"
 
     return cfg
 
@@ -384,4 +399,3 @@ def set_todo_group(cfg: Dict[str, Any], username: str,
 
 def remove_todo_group(cfg: Dict[str, Any], username: str) -> None:
     (cfg.setdefault("todo", {}).setdefault("groups", {})).pop(username, None)
-

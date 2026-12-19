@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""微信消息发送（Windows 键鼠级 UI 自动化，逐字输入，降低风控风险）。
+"""微信消息发送（Windows 键鼠级 UI 自动化；文本逐字输入，表情包按图片发送）。
 
 技术路线（已在本机微信 4.2.1.8 实测通过）：
 1. 通过 vendored UIA 驱动（只读方式热激活 Qt 无障碍开关）拿到会话列表控件；
 2. 在会话列表中点击目标联系人所在行，并**严格校验**当前聊天标题；
 3. 点击输入框 -> Ctrl+A/Delete 清空 -> Unicode SendInput 逐字输入（随机间隔）；
-4. 回读输入框内容校验 -> Enter 发送；
+   本地表情包则是把图片以 CF_DIB 放入剪贴板 -> Ctrl+V -> 确认输入框出现图片预览；
+4. 回读输入框内容/确认图片预览 -> Enter 发送；
 5. 从本机数据库（只读解密）确认消息真的入库。
 
 安全原则：
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import random
 import threading
 import time
@@ -41,6 +43,7 @@ SW_MINIMIZE = 6
 VK_RETURN = 0x0D
 VK_CONTROL = 0x11
 VK_A = 0x41
+VK_V = 0x56
 VK_DELETE = 0x2E
 
 
@@ -115,6 +118,7 @@ class SendResult:
     sent_text: str = ""
     local_id: Optional[int] = None
     elapsed: float = 0.0
+    image_name: str = ""
 
 
 class WeChatSender:
@@ -342,7 +346,7 @@ class WeChatSender:
         if "\n" in text or "\r" in text:
             text = " ".join(text.splitlines())
         fmt = cfg.get("format", {})
-        max_chars = int(fmt.get("max_chars") or 120)
+        max_chars = int(fmt.get("max_chars") or 50)
         if len(text) > max_chars:
             text = text[:max_chars]
         wx = cfg.get("wechat", {})
@@ -449,6 +453,253 @@ class WeChatSender:
                         user32.ShowWindow(hwnd, SW_MINIMIZE)
                 except Exception:  # noqa: BLE001
                     pass
+
+    # ------------------------------------------------------------------
+    # 本地图片（表情包）发送
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _copy_image_to_clipboard(image_path: str) -> None:
+        """把一张本地图片以 CF_DIB 写入剪贴板（不依赖微信收藏表情面板）。"""
+        try:
+            import io
+            import win32clipboard
+            import win32con
+            from PIL import Image
+        except Exception as exc:  # noqa: BLE001
+            raise SendError("缺少发送图片所需组件（Pillow/pywin32）：%s" % exc)
+        try:
+            with Image.open(image_path) as img:
+                try:
+                    img.seek(0)  # 动图只取第一帧
+                except Exception:  # noqa: BLE001
+                    pass
+                rgba = img.convert("RGBA")
+                # 用白底合成透明区域，避免剪贴板里变成黑色背景。
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                buf = io.BytesIO()
+                bg.save(buf, "BMP")
+                dib = buf.getvalue()[14:]  # 去掉 14 字节 BITMAPFILEHEADER 即 CF_DIB
+        except SendError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise SendError("读取表情包图片失败：%s" % exc)
+        if not dib:
+            raise SendError("表情包图片为空")
+        opened = False
+        for _ in range(8):
+            try:
+                win32clipboard.OpenClipboard()
+                opened = True
+                break
+            except Exception:  # noqa: BLE001
+                time.sleep(0.1)
+        if not opened:
+            raise SendError("剪贴板正被其他程序占用，图片未复制")
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
+        except Exception as exc:  # noqa: BLE001
+            raise SendError("写入剪贴板失败：%s" % exc)
+        finally:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _paste_clipboard() -> None:
+        """发送 Ctrl+V（剪贴板内容由调用方提前放好）。"""
+        scan_ctrl = user32.MapVirtualKeyW(VK_CONTROL, 0)
+        scan_v = user32.MapVirtualKeyW(VK_V, 0)
+        kb_event(vk=VK_CONTROL, scan=scan_ctrl)
+        kb_event(vk=VK_V, scan=scan_v)
+        kb_event(vk=VK_V, scan=scan_v, flags=KEYEVENTF_KEYUP)
+        kb_event(vk=VK_CONTROL, scan=scan_ctrl, flags=KEYEVENTF_KEYUP)
+
+    def _latest_local_id(self, db, username: str) -> Optional[int]:
+        """记录发送前最新 local_id，用于确认之后真的新增了一条图片消息。"""
+        if db is None:
+            return None
+        try:
+            msgs = db.get_messages(username, limit=12)
+        except Exception:  # noqa: BLE001
+            return None
+        best: Optional[int] = None
+        for msg in msgs or ():
+            try:
+                lid = int(msg.get("local_id"))
+            except (TypeError, ValueError):
+                continue
+            if best is None or lid > best:
+                best = lid
+        return best
+
+    def send_image(self, db, username: str, display_name: str, image_path: str,
+                   cfg: Dict[str, Any],
+                   cancel: Optional[Callable[[], bool]] = None) -> SendResult:
+        """把本地图片作为普通图片消息发给好友（剪贴板粘贴 + Enter，并校验入库）。
+
+        用于本地「表情包」文件夹自动配图：图片直接以普通图片气泡发出，不打开
+        微信收藏表情面板。返回 SendResult；ok=True 表示已粘贴并按下回车，
+        verified=True 表示数据库确认新增了一条自己发出的「图片」消息。
+        """
+        t_start = time.time()
+        path = os.path.abspath(str(image_path or ""))
+        name = os.path.basename(path)
+        if not image_path or not os.path.isfile(path):
+            return SendResult(False, "表情包图片不存在：%s" % (image_path or ""),
+                              elapsed=round(time.time() - t_start, 2))
+        if os.path.splitext(name)[1].lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"):
+            return SendResult(False, "不支持的表情包图片格式：%s" % name,
+                              elapsed=round(time.time() - t_start, 2))
+
+        with WeChatSender.SEND_LOCK, self._lock:
+            ui = None
+            was_minimized = False
+            hwnd = 0
+            pasted = False
+            sent = False
+            baseline: Optional[int] = None
+            try:
+                ui = self._ensure_ui()
+                win = ui._win
+                try:
+                    hwnd = int(getattr(win, "NativeWindowHandle", 0)) or 0
+                except Exception:  # noqa: BLE001
+                    hwnd = 0
+                if hwnd:
+                    try:
+                        was_minimized = bool(user32.IsIconic(hwnd))
+                    except Exception:  # noqa: BLE001
+                        was_minimized = False
+                if hwnd and was_minimized:
+                    try:
+                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        time.sleep(0.6)
+                        ui.ensure_window(wake=False)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                baseline = self._latest_local_id(db, username)
+                self.open_chat(display_name, ui=ui)
+                self._require_foreground(ui, hwnd)
+
+                input_ctrl = ui._chat_input()
+                if input_ctrl is None:
+                    raise SendError("找不到聊天输入框（可能当前不是好友会话）")
+                rc = input_ctrl.BoundingRectangle
+                user32.SetCursorPos(int((rc.left + rc.right) / 2),
+                                    int((rc.top + rc.bottom) / 2))
+                time.sleep(0.2)
+                user32.mouse_event(0x0002, 0, 0, 0, 0)
+                time.sleep(0.04)
+                user32.mouse_event(0x0004, 0, 0, 0, 0)
+                time.sleep(0.3)
+
+                # 先清空输入框里的残留草稿，再放图片；避免图片和旧文字一起被发出去。
+                self._clear_input(ui)
+                if cancel is not None and cancel():
+                    raise SendError("发送已取消")
+
+                self._copy_image_to_clipboard(path)
+                self._paste_clipboard()
+
+                got = ""
+                for _ in range(10):
+                    time.sleep(0.3)
+                    try:
+                        got = ui._read_edit_value(input_ctrl) or ""
+                    except Exception:  # noqa: BLE001
+                        got = ""
+                    if "\ufffc" in got:
+                        break
+                if "\ufffc" not in got:
+                    raise SendError("图片未成功进入输入框，已放弃发送（未按回车）")
+                pasted = True
+
+                # 发送前最后两道安全校验：当前聊天仍是目标好友 + 微信仍在前台。
+                current = ui.current_chat()
+                if current != display_name:
+                    raise SendError("发送前会话校验失败：当前是「%s」，不是「%s」"
+                                    % (current, display_name))
+                self._require_foreground(ui, hwnd)
+                if cancel is not None and cancel():
+                    raise SendError("发送已取消")
+
+                self._press(VK_RETURN)
+                sent = True
+                time.sleep(1.0)
+
+                verified, local_id = self._verify_image_sent(
+                    db, username, t_start, baseline)
+                elapsed = round(time.time() - t_start, 2)
+                if not verified:
+                    log.warning("图片已按回车，但数据库未确认入库（%s）", display_name)
+                return SendResult(True, "", verified=verified, sent_text="[表情包]",
+                                  local_id=local_id, elapsed=elapsed, image_name=name)
+            except SendError as exc:
+                return SendResult(False, str(exc), elapsed=round(time.time() - t_start, 2),
+                                  image_name=name)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("发送图片异常")
+                self._ui = None
+                return SendResult(False, "发送图片异常：%s" % exc,
+                                  elapsed=round(time.time() - t_start, 2), image_name=name)
+            finally:
+                # 已粘贴但没发出去（例如会话被切走/用户取消）：清掉输入框里的图片，
+                # 不留半成品；只清理仍属于目标会话的输入框。
+                if pasted and not sent and ui is not None:
+                    try:
+                        if ui.current_chat() == display_name:
+                            self._clear_input(ui)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    if was_minimized and hwnd and cfg.get("wechat", {}).get(
+                            "restore_window_state", True):
+                        user32.ShowWindow(hwnd, SW_MINIMIZE)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _verify_image_sent(self, db, username: str, t_start: float,
+                           baseline: Optional[int]) -> Tuple[bool, Optional[int]]:
+        """从数据库确认新增了一条自己发出的「图片」消息（最多等约 6 秒）。"""
+        if db is None:
+            return False, None
+        for attempt in range(6):
+            try:
+                msgs = db.get_messages(username, limit=8)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("图片入库校验读库失败（第 %d 次）：%s", attempt + 1, exc)
+                time.sleep(0.6)
+                continue
+            for msg in msgs or ():
+                if msg.get("type") != "图片":
+                    continue
+                sender = msg.get("sender_username") or ""
+                try:
+                    is_self = sender == db.self_username
+                except Exception:  # noqa: BLE001
+                    is_self = False
+                if not is_self:
+                    continue
+                try:
+                    lid = int(msg.get("local_id"))
+                except (TypeError, ValueError):
+                    lid = -1
+                if baseline is not None and lid <= baseline:
+                    continue
+                if baseline is None:
+                    try:
+                        ctime = int(msg.get("create_time") or 0)
+                    except (TypeError, ValueError):
+                        ctime = 0
+                    if ctime and ctime < int(t_start) - 3:
+                        continue
+                return True, msg.get("local_id")
+            time.sleep(0.6)
+        return False, None
 
     @staticmethod
     def _loose_match(a: str, b: str) -> bool:

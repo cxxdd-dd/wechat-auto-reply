@@ -40,6 +40,7 @@ from . import todo as todo_mod
 from .accounts import LoggedInAccount
 from .llm import FilterError, LLMError, ReplyGenerator, test_connection
 from .sender import SendResult, WeChatSender
+from .stickers import StickerSelector
 from .todo import LLMTodoExtractor, TodoStore
 from .wechat_db import (WeChatData, WeChatDataError, message_placeholder,
                         message_text)
@@ -124,6 +125,7 @@ class Controller:
         self.cfg: Dict[str, Any] = appconfig.normalize_config(
             cfg if cfg is not None else appconfig.load_config())
         self.gen = ReplyGenerator(self.cfg)
+        self._sticker_selector = StickerSelector(self.cfg)
 
         # 账号发现 / 依赖工厂（测试可注入假实现）
         self._discovery = discovery or accounts_mod.discover_logged_in_accounts
@@ -311,6 +313,7 @@ class Controller:
             todo_added = new_todo_groups - old_todo_groups
             todo_removed = old_todo_groups - new_todo_groups
             self.gen.update_config(new_cfg)
+            self._sticker_selector.update_config(new_cfg)
             self._todo_extractor.update_config(new_cfg)
             for username in removed:
                 self._pending.pop(username, None)
@@ -387,6 +390,12 @@ class Controller:
                                    if p.account == rt.account),
                 })
             pending_count = len(self._pending)
+            # 账号级暂停的汇总（供界面/托盘展示）：只有「已连接且全部单独暂停」才算
+            # 有效暂停；未连接的账号不参与判断，避免一个离线账号把整体误判为已暂停。
+            connected_accounts = [a for a in account_list if a["connected"]]
+            accounts_paused_count = sum(1 for a in connected_accounts if a["paused"])
+            accounts_all_paused = bool(connected_accounts) and all(
+                a["paused"] for a in connected_accounts)
             whitelist_count = len(
                 (self.cfg.get("whitelist", {}) or {}).get("friends") or {})
             todo_cfg = self.cfg.get("todo") or {}
@@ -402,6 +411,8 @@ class Controller:
                 "accounts": account_list,
                 "account_count": len(account_list),
                 "account_ready_count": sum(1 for a in account_list if a["connected"]),
+                "accounts_paused_count": accounts_paused_count,
+                "accounts_all_paused": accounts_all_paused,
                 "whitelist_count": whitelist_count,
                 "pending_count": pending_count,
                 "todo_enabled": bool(todo_cfg.get("enabled")),
@@ -1504,15 +1515,64 @@ class Controller:
             time.sleep(random.uniform(0.3, 0.9))
 
         if sent_any:
+            sticker_sent = self._maybe_send_sticker(
+                rt, username, display, cfg, history, incoming, bubbles)
+            reply_label = " / ".join(bubbles) + (" / [表情包]" if sticker_sent else "")
             with self._lock:
                 self._last_reply_time = time.time()
                 self._last_reply_target = display
-                self._last_reply_text = " / ".join(bubbles)
+                self._last_reply_text = reply_label
                 self._chat_last_reply[username] = time.time()
                 self._reply_times.append(time.time())
                 self._pending.pop(username, None)
             log.info("已自动回复「%s」（账号：%s）：%s", display, rt.label,
-                     " / ".join(bubbles))
+                     reply_label)
+
+    def _maybe_send_sticker(self, rt, username: str, display: str,
+                            cfg: Dict[str, Any],
+                            history: List[Tuple[str, str]],
+                            incoming: List[Tuple[str, str]],
+                            bubbles: List[str]) -> bool:
+        """文字回复成功后，视配置和语境从本地「表情包」文件夹补发一张图片；绝不抛异常。"""
+        try:
+            st_cfg = cfg.get("stickers") or {}
+            if not st_cfg.get("enabled", True):
+                return False
+            chance = float(st_cfg.get("chance", 0.7) or 0)
+            if chance <= 0:
+                return False
+            if not self._sticker_selector.has_candidates():
+                log.debug("表情包：本地「表情包」文件夹没有可用图片，跳过")
+                return False
+            if random.random() >= chance:
+                log.debug("表情包：本次随机未命中（概率 %.0f%%）", chance * 100)
+                return False
+            chosen = self._sticker_selector.select(history, incoming, bubbles)
+            if chosen is None:
+                return False
+            log.info("表情包：为「%s」选中本地图片「%s」（%s），正在发送……",
+                     display, chosen.description, chosen.filename)
+            result = rt.sender.send_image(
+                rt.db, username, display, chosen.path, cfg)
+            if result is not None and getattr(result, "ok", False):
+                if getattr(result, "verified", False):
+                    log.info("表情包：已发送本地图片「%s」（%s）给「%s」",
+                             chosen.description, chosen.filename, display)
+                else:
+                    log.warning("表情包：已发送本地图片「%s」，但数据库未确认入库（%s）",
+                                chosen.filename, display)
+                return True
+            err = getattr(result, "error", "") if result is not None else "无返回"
+            log.warning("表情包：发送本地图片「%s」失败（%s），本次仅保留文字回复",
+                        chosen.filename, err)
+            try:
+                rt.sender.reset()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        except Exception as exc:  # noqa: BLE001 - 表情包失败不影响文字回复
+            log.warning("表情包：发送流程异常（%s），本次仅保留文字回复", exc)
+            return False
 
     def _has_recent_manual_self(self, db, username: str,
                                 since_ts: float) -> bool:

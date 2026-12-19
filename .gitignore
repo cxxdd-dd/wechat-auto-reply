@@ -1,4 +1,4 @@
-# 运行时数据与个人配置（不要提交）
+﻿# 运行时数据与个人配置（不要提交）
 data/
 config.json
 wechatauto_logs/
@@ -15,3 +15,8 @@ tools/_*.py
 ~$*
 .DS_Store
 Thumbs.db
+
+# 用户本地表情包图片：仓库只保留模板说明，不提交个人图片
+表情包/*
+!表情包/README.md
+!表情包/表情说明.json

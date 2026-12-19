@@ -40,6 +40,12 @@ SCREENSHOT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui_
 TODO_SCREENSHOT_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "gui_smoke_todo.png"
 )
+PAUSED_SCREENSHOT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "gui_smoke_all_paused.png"
+)
+STICKER_SCREENSHOT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "gui_smoke_stickers.png"
+)
 
 FRIENDS: List[Dict[str, Any]] = [
     {
@@ -216,6 +222,10 @@ class FakeController:
             "accounts": copy.deepcopy(self.accounts),
             "account_count": len(self.accounts),
             "account_ready_count": sum(1 for a in self.accounts if a.get("connected")),
+            "accounts_paused_count": sum(
+                1 for a in self.accounts if a.get("connected") and a.get("paused")),
+            "accounts_all_paused": bool(self.accounts) and all(
+                a.get("paused") for a in self.accounts if a.get("connected")),
             # 待办摘要（docs/TODO_FEATURE_SPEC.md §2.4）
             "todo_enabled": bool((self.config.get("todo") or {}).get("enabled", True)),
             "todo_groups": len(((self.config.get("todo") or {}).get("groups")) or {}),
@@ -269,7 +279,12 @@ class FakeController:
         self.account_paused[str(account)] = True
 
     def resume_account(self, account: str) -> None:
-        self.account_paused[str(account)] = False
+        account = str(account)
+        self.account_paused[account] = False
+        for acc in self.accounts:
+            if acc.get("account") == account:
+                acc["paused"] = False
+        self._append_log("[INFO] 账号已恢复自动回复（测试）")
 
     def toggle_account_pause(self, account: str) -> bool:
         account = str(account)
@@ -586,6 +601,74 @@ def run() -> int:
     assert len(fake.toggle_account_calls) == 2
     print("[5b/10] 各账号单独暂停/恢复正常")
 
+    # ---- 全部账号单独暂停：界面/托盘应显示「已暂停」，并可一键恢复全部 ----
+    from app.gui.tray import _status_state as _tray_status_state, _tooltip_for as _tray_tooltip
+
+    # 账号开关区应排在统计卡与操作按钮之前，首屏可见。
+    assert app.ov_accounts_frame.winfo_rooty() < app.ov_white_label.winfo_rooty(), \
+        "账号开关区应位于统计卡上方"
+    assert fake.toggle_account_pause("wxid_test1_aaaa") is True
+    assert fake.toggle_account_pause("wxid_test2_bbbb") is True
+    assert wait_for(
+        app.root,
+        lambda: "已暂停（全部账号单独暂停）" in str(app.status_big_label.cget("text"))
+        and "已暂停（全部账号单独暂停）" in str(app.ov_big_label.cget("text")),
+        3.0,
+        "全部账号单独暂停后状态条应显示已暂停",
+    ), "全部账号单独暂停仍显示：{}".format(app.status_big_label.cget("text"))
+    assert fake.paused is False, "账号级全部暂停不应篡改全局 paused"
+    assert str(app.btn_toggle_pause.cget("text")) == "恢复自动回复", "有效暂停时顶部按钮应为恢复"
+    assert str(app.ov_btn_pause.cget("text")) == "恢复自动回复", "有效暂停时概览按钮应为恢复"
+    assert "全部被单独暂停" in str(app.ov_accounts_notice.cget("text")), "应显示全部暂停提示条"
+    assert bool(app.ov_accounts_notice.winfo_ismapped()), "全部暂停提示条应可见"
+    assert str(app.btn_toggle_log.cget("text")) == "展开日志", "日志默认收起"
+    assert not bool(app.log_body.winfo_ismapped()), "默认收起时日志正文应隐藏"
+    _st = fake.get_status()
+    assert _tray_status_state(_st) == "paused", "全部账号单独暂停时托盘应为暂停态"
+    _tip = _tray_tooltip(_st)
+    assert "全部账号单独暂停" in _tip, "托盘提示应说明全部账号单独暂停：{}".format(_tip)
+    assert "测试号一已暂停" in _tip and "测试号二已暂停" in _tip, "托盘提示应列出账号：{}".format(_tip)
+    app.notebook.select(0)
+    pump(app.root, 0.1)
+    capture_window(app, PAUSED_SCREENSHOT_PATH)
+    app.ov_btn_pause.invoke()
+    assert wait_for(
+        app.root,
+        lambda: "运行中" in str(app.status_big_label.cget("text"))
+        and not any(fake.account_paused.values()),
+        3.0,
+        "一键恢复全部账号",
+    ), "一键恢复后状态：{} / {}".format(app.status_big_label.cget("text"), fake.account_paused)
+    assert "已恢复全部账号" in str(app.footer_label.cget("text")), "底部应提示已恢复全部账号"
+    assert not bool(app.ov_accounts_notice.winfo_ismapped()), "恢复后提示条应隐藏"
+    assert _tray_status_state(fake.get_status()) == "running"
+
+    # ---- 只暂停部分账号：整体仍运行中，但顶部信息行/账号行应有明确提示 ----
+    fake.toggle_account_pause("wxid_test2_bbbb")
+    assert wait_for(
+        app.root,
+        lambda: "运行中" in str(app.status_big_label.cget("text"))
+        and "已暂停 1 个账号" in str(app.status_info_label.cget("text"))
+        and "已单独暂停" in str(app._account_rows["wxid_test2_bbbb"]["label"].cget("text")),
+        3.0,
+        "部分账号暂停提示",
+    ), "部分暂停后：{} / {}".format(app.status_info_label.cget("text"),
+                                      app._account_rows["wxid_test2_bbbb"]["label"].cget("text"))
+    assert str(app.btn_toggle_pause.cget("text")) == "暂停自动回复", "部分暂停仍可暂停全局"
+    assert not bool(app.ov_accounts_notice.winfo_ismapped()), "部分暂停不显示全部暂停提示条"
+    _st = fake.get_status()
+    assert _tray_status_state(_st) == "running"
+    assert "测试号一运行中" in _tray_tooltip(_st) and "测试号二已暂停" in _tray_tooltip(_st), \
+        "部分暂停时托盘提示应分别列出各账号状态：{}".format(_tray_tooltip(_st))
+    fake.toggle_account_pause("wxid_test2_bbbb")
+    assert wait_for(
+        app.root,
+        lambda: "已暂停 1 个账号" not in str(app.status_info_label.cget("text")),
+        3.0,
+        "恢复部分暂停后顶部提示消失",
+    ), "恢复后顶部信息：{}".format(app.status_info_label.cget("text"))
+    print("[5c/10] 全部/部分账号单独暂停：状态、提示、托盘与一键恢复正常")
+
     # ---- 性格与格式页 ----
     app.notebook.select(2)
     pump(app.root, 0.1)
@@ -631,6 +714,27 @@ def run() -> int:
     assert bool(app.lbl_test_mode_hint.winfo_ismapped()), "勾选测试模式后应显示警告提示"
     assert "*" in app.root.title(), "勾选测试模式后标题应带未保存标记"
     print("[6b/10] 回复行为页：测试模式勾选与警告提示正常")
+
+    # ---- 回复行为页：本地表情包开关与触发概率 ----
+    assert hasattr(app, "chk_stickers"), "回复行为页缺少「本地表情包」开关"
+    assert hasattr(app, "spin_sticker_chance"), "回复行为页缺少表情包触发概率输入框"
+    assert hasattr(app, "_open_sticker_folder"), "回复行为页缺少「打开表情包文件夹」按钮回调"
+    assert bool(app.var_stickers_enabled.get()) is True, "本地表情包默认应启用"
+    assert str(app.var_sticker_chance.get()) == "70", "表情包默认触发概率应为 70%：{}".format(
+        app.var_sticker_chance.get())
+    app.chk_stickers.invoke()
+    pump(app.root, 0.05)
+    assert bool(app.var_stickers_enabled.get()) is False, "关闭本地表情包后变量应为 False"
+    app.chk_stickers.invoke()
+    pump(app.root, 0.05)
+    assert bool(app.var_stickers_enabled.get()) is True, "重新开启本地表情包后变量应为 True"
+    app.var_sticker_chance.set("50")
+    app._mark_dirty()
+    pump(app.root, 0.05)
+    assert "*" in app.root.title(), "修改表情包触发概率后标题应带未保存标记"
+    capture_window(app, STICKER_SCREENSHOT_PATH)
+    print("[6c/10] 回复行为页：本地表情包开关与触发概率正常（截图 {}）".format(
+        STICKER_SCREENSHOT_PATH))
 
     # ---- 待办页：待办清单 / 群聊白名单 ----
     assert app.notebook.index("end") == 7, "Notebook 应有 7 页：{}".format(app.notebook.index("end"))
@@ -718,6 +822,7 @@ def run() -> int:
         "whitelist",
         "control",
         "reply",
+        "stickers",
         "todo",
     }, "apply_config 收到的不是完整配置：{}".format(sorted(applied.keys()))
     assert applied["personality"]["preset"] == "幽默风趣"
@@ -725,6 +830,8 @@ def run() -> int:
     assert applied["format"]["max_chars"] == 150
     assert applied["reply"]["test_mode"] is True, "测试模式没有写回配置：{}".format(
         applied["reply"].get("test_mode"))
+    assert applied["stickers"] == {"enabled": True, "chance": 0.5}, (
+        "本地表情包配置没有写回：{}".format(applied.get("stickers")))
     assert applied["format"]["style_hint"] == "测试风格补充"
     assert applied["llm"]["base_url"] == "https://api.test.example/v1"
     assert applied["llm"]["api_key"] == "sk-test-123456"

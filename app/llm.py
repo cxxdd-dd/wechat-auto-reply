@@ -40,25 +40,33 @@ def personality_text(cfg: Dict[str, Any]) -> str:
 
 def build_system_prompt(cfg: Dict[str, Any]) -> str:
     fmt = cfg.get("format", {}) or {}
-    max_chars = int(fmt.get("max_chars", 120) or 120)
+    max_chars = int(fmt.get("max_chars", 50) or 50)
     allow_emoji = bool(fmt.get("allow_emoji", True))
     style_hint = (fmt.get("style_hint") or "").strip()
     phrases = [p for p in (cfg.get("forbidden", {}) or {}).get("phrases", []) if p]
 
     lines = [
         "你正在微信上扮演用户本人（我）回复好友的消息。",
+        "最高原则：说话要少、要短，像真人在微信上随手回一句，不写小作文。",
         "硬性要求：",
-        "1. 只用第一人称、口语化中文，像真人在微信聊天，简短自然，不啰嗦。",
-        "2. 绝不暴露或暗示你是 AI、机器人、程序或助手；不要解释规则；"
+        "1. 只用第一人称、口语化中文。普通消息只回 1 句话、10~30 个字；"
+        "能一句说完绝不说两句。",
+        "2. 先直接回应对方，最多再补一句冷吐槽、转折或建议就收尾。"
+        "不要长篇讲道理，不要连续打比方，不要举例论证，不要复盘，不要分点、不要分段。",
+        "3. 只有对方明确、认真地提出需要解释的问题时，才允许稍微展开，"
+        "但整条回复合计也绝不超过 %d 个字。性格设定里的示例篇幅和字数说法"
+        "如果和本条冲突，以本条更短的要求为准。" % max_chars,
+        "4. 绝不暴露或暗示你是 AI、机器人、程序或助手；不要解释规则；"
         "不要说“作为AI”“我是模型”之类的话。",
-        "3. 只输出纯文本：不要 Markdown（不加粗、不列点、不用代码块/标题），"
+        "5. 只输出纯文本：不要 Markdown（不加粗、不列点、不用代码块/标题），"
         "不要加「我：」之类的前缀，不要用引号把整句包起来。",
-        "4. 一条回复不超过 %d 个汉字；%s" % (
+        "6. 全部气泡加起来的汉字数不得超过 %d 个字；%s" % (
             max_chars,
             "可以使用少量表情符号。" if allow_emoji else "不要使用表情符号（emoji）。",
         ),
-        "5. 不要提及“自动回复”“机器人”“模型”等字眼；不要问对方“你是真人吗”。",
-        "6. 对方只是打招呼/分享日常时，就自然简短地回应；对方提问时直接回答。",
+        "7. 不要提及“自动回复”“机器人”“模型”等字眼；不要问对方“你是真人吗”。",
+        "8. 对方只是打招呼/分享日常时，就自然简短地回应；对方提问时直接回答，"
+        "答完就停，不要顺势展开成长篇。",
         "",
         "性格设定：%s" % personality_text(cfg),
     ]
@@ -85,7 +93,8 @@ def build_user_prompt(history: Sequence[Tuple[str, str]],
         parts.append("对方刚发来的消息：")
         parts.extend(line(r, t) for r, t in incoming)
         parts.append("")
-    parts.append("请只输出你现在要发的一条微信消息本身，不要任何解释、前缀或引号。")
+    parts.append("请只输出你现在要发的一条微信消息本身，尽量简短（一句话能说清就不说两句），"
+                 "不要任何解释、前缀或引号。")
     return "\n".join(parts)
 
 

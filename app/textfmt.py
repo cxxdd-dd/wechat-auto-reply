@@ -102,7 +102,7 @@ def clean_reply(text: str, cfg: Dict[str, Any]) -> str:
     """清洗 LLM 输出为可直接发送的微信文本（单条）。"""
     fmt = cfg.get("format", {}) or {}
     allow_emoji = bool(fmt.get("allow_emoji", True))
-    max_chars = int(fmt.get("max_chars", 120) or 120)
+    max_chars = int(fmt.get("max_chars", 50) or 50)
 
     out = (text or "").strip()
     out = strip_markdown(out)
@@ -124,7 +124,7 @@ def split_bubbles(text: str, cfg: Dict[str, Any]) -> List[str]:
     """按配置把回复拆成 1..max_bubbles 条连续气泡。"""
     fmt = cfg.get("format", {}) or {}
     max_bubbles = max(1, int(fmt.get("max_bubbles", 1) or 1))
-    max_chars = int(fmt.get("max_chars", 120) or 120)
+    max_chars = int(fmt.get("max_chars", 50) or 50)
     text = (text or "").strip()
     if not text:
         return []

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import queue
 import sys
 import threading
@@ -30,14 +31,28 @@ from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import theme as ui_theme
+from .. import paths as app_paths
+from .pause_view import (
+    PAUSE_KIND_ALL_ACCOUNTS,
+    PAUSE_KIND_GLOBAL,
+    accounts_paused_count,
+    all_connected_accounts_paused,
+    connected_accounts,
+    pause_button_text,
+    pause_kind,
+)
 from .theme import (
+    C,
+    IconButton,
     SmoothButton,
-    apply_dark_theme,
-    enable_dark_titlebar,
+    ToggleSwitch,
+    apply_theme,
     enhance_tree,
     make_card,
     polish_tk_widgets,
     repaint_tree_rows,
+    set_titlebar_mode,
+    switch_theme,
 )
 
 try:
@@ -62,7 +77,27 @@ UI_REFRESH_MS = 500        # 状态/日志刷新间隔
 ACTION_POLL_MS = 200       # 托盘动作轮询间隔
 MAX_LOG_LINES = 400        # 日志区最多保留行数
 
-STATUS_COLOR_RUNNING = ui_theme.SUCCESS
+# 状态色 / 提示色改为动态取值（跟随主题切换）
+STATUS_COLOR_RUNNING = ui_theme.SUCCESS  # 兼容旧引用（主题切换后以 _c() 动态为准）
+
+
+def _c(key: str) -> str:
+    """动态取当前主题色（主题切换后即时生效）。"""
+    return C(key)
+
+
+def _status_color_running() -> str:
+    return C("SUCCESS")
+
+
+def _status_color_paused() -> str:
+    return C("WARN")
+
+
+def _status_color_disabled() -> str:
+    return C("MUTED")
+
+
 STATUS_COLOR_PAUSED = ui_theme.WARN
 STATUS_COLOR_DISABLED = ui_theme.MUTED
 HINT_COLOR = ui_theme.MUTED
@@ -71,7 +106,7 @@ WARN_COLOR = ui_theme.WARN
 OK_COLOR = ui_theme.SUCCESS
 
 LOG_BG = ui_theme.LOG_BG
-STATUS_BAR_BG = "#11151A"
+STATUS_BAR_BG = "#11151A"  # 占位；实际渲染统一走 _c("STATUS_BAR_BG")
 STATUS_BAR_BORDER = ui_theme.BORDER
 TEXT_SUBTLE = ui_theme.DIM
 
@@ -229,6 +264,59 @@ class _ScrollFrame(ttk.Frame):
             pass
 
 
+class _SwitchRow(tk.Frame):
+    """「苹果开关 + 说明文字」行。
+
+    对外暴露与开关一致的 .invoke()/.get()/.configure(state=)/.cget("state")，
+    使测试里 ``app.chk_xxx.invoke()`` 的用法保持不变。内部开关在 .switch 属性。
+    """
+
+    def __init__(
+        self,
+        master: Any,
+        variable: tk.BooleanVar,
+        label: str,
+        command: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(master, background=C("BG"))
+        self.switch = ToggleSwitch(self, variable=variable, command=command)
+        self.switch.pack(side="left")
+        if label:
+            self.label = tk.Label(
+                self, text=label, background=C("BG"), foreground=C("TEXT"),
+                anchor="w")
+            self.label.pack(side="left", padx=(8, 0))
+
+    def invoke(self) -> None:
+        self.switch.invoke()
+
+    def get(self) -> bool:
+        return self.switch.get()
+
+    def set(self, value: bool) -> None:
+        self.switch.set(value)
+
+    def cget(self, key: str) -> Any:
+        if key == "state":
+            return self.switch.cget("state")
+        return self.switch.cget(key)
+
+    def configure(self, cnf: Any = None, **kwargs: Any) -> Any:  # noqa: D401
+        if "state" in kwargs:
+            return self.switch.configure(state=kwargs["state"])
+        return self.switch.configure(cnf, **kwargs)
+
+    config = configure
+
+    def _refresh_theme(self) -> None:
+        try:
+            self.configure(background=C("BG"))
+            if hasattr(self, "label"):
+                self.label.configure(background=C("BG"), foreground=C("TEXT"))
+        except tk.TclError:
+            pass
+
+
 class SettingsApp:
     """微信自动回复设置窗口。
 
@@ -252,7 +340,9 @@ class SettingsApp:
         self._llm_testing = False
         self._friends_loaded = False
         self._friends_loading = False
-        self._log_collapsed = False
+        # 默认收起日志区：把首屏空间留给「状态 + 各账号开关 + 统计 + 操作按钮」；
+        # 日志仍每 0.5 秒在后台刷新，点右上角「展开日志」即可查看。
+        self._log_collapsed = True
         self._centered = False
 
         # ---- 数据缓存 ----
@@ -322,7 +412,20 @@ class SettingsApp:
         self.root.grid_columnconfigure(0, weight=1)
 
     def _setup_style(self) -> None:
-        self.style = apply_dark_theme(self.root, self._font_family)
+        # 读取初始主题偏好（config 的 app.theme，默认 dark）
+        mode = "dark"
+        try:
+            cfg = self.controller.get_config()
+            if isinstance(cfg, dict):
+                app_cfg = cfg.get("app")
+                if isinstance(app_cfg, dict):
+                    theme = str(app_cfg.get("theme") or "").lower()
+                    if theme in ("dark", "light"):
+                        mode = theme
+        except Exception:
+            pass
+        self.style = apply_theme(self.root, self._font_family, mode=mode)
+        self._theme_mode = mode
 
     def _init_variables(self) -> None:
         # 页 3 性格与格式
@@ -358,6 +461,8 @@ class SettingsApp:
         self.var_only_text = tk.BooleanVar(value=True)
         self.var_skip_startup_backlog = tk.BooleanVar(value=True)
         self.var_test_mode = tk.BooleanVar(value=False)
+        self.var_stickers_enabled = tk.BooleanVar(value=True)
+        self.var_sticker_chance = tk.StringVar()
 
         # 页 2 白名单
         self.var_search = tk.StringVar()
@@ -403,11 +508,16 @@ class SettingsApp:
             self.btn_save.configure(font=(self._font_family, 10, "bold"), padx=20, pady=6)
         except tk.TclError:
             pass
-        # Windows 深色标题栏（Win10 1809+ / Win11），失败不影响功能
+        # Windows 标题栏跟随主题（Win10 1809+ / Win11），失败不影响功能
         try:
             self.root.update_idletasks()
-            enable_dark_titlebar(self.root)
+            set_titlebar_mode(self.root, dark=(self._theme_mode == "dark"))
         except tk.TclError:
+            pass
+        # 主题按钮初始图标：当前深色显示「月亮」，浅色显示「太阳」
+        try:
+            self.btn_theme.set_symbol("moon" if self._theme_mode == "dark" else "sun")
+        except (tk.TclError, AttributeError):
             pass
 
     # ---------------------------------------------------------------- 顶部状态条
@@ -415,59 +525,75 @@ class SettingsApp:
         family = self._font_family
         bar = tk.Frame(
             self.root,
-            background=STATUS_BAR_BG,
+            background=_c("STATUS_BAR_BG"),
             highlightthickness=0,
         )
         bar.grid(row=0, column=0, sticky="ew")
         bar.grid_columnconfigure(0, weight=1)
         self.status_bar = bar
+        self._status_bar_widgets: list = []
 
-        # 顶部 2px 橙色描线（品牌点缀）
-        accent_line = tk.Frame(bar, background=ui_theme.ACCENT, height=2)
+        # 顶部 2px 品牌描线（iOS 蓝）
+        accent_line = tk.Frame(bar, background=_c("ACCENT"), height=2)
         accent_line.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self._accent_line = accent_line
 
         self.status_big_label = tk.Label(
             bar,
             text="● 正在读取状态…",
             font=(family, 16, "bold"),
-            foreground=STATUS_COLOR_DISABLED,
-            background=STATUS_BAR_BG,
+            foreground=_status_color_disabled(),
+            background=_c("STATUS_BAR_BG"),
             anchor="w",
         )
         self.status_big_label.grid(row=1, column=0, sticky="ew", padx=(18, 8), pady=(10, 2))
+        self._status_bar_widgets.append(self.status_big_label)
 
-        buttons = tk.Frame(bar, background=STATUS_BAR_BG)
+        buttons = tk.Frame(bar, background=_c("STATUS_BAR_BG"))
         buttons.grid(row=1, column=1, sticky="e", padx=(0, 14), pady=(9, 2))
-        self.btn_toggle_pause = SmoothButton(
-            buttons, text="暂停自动回复", command=self._on_toggle_pause, kind="toolbar_warn")
-        self.btn_toggle_pause.pack(side="left", padx=(4, 0))
-        self.btn_force_check = SmoothButton(
-            buttons, text="立即检查", command=self._on_force_check, kind="toolbar")
+        # 主题切换图标按钮（太阳 / 月亮）
+        self.btn_theme = IconButton(
+            buttons, symbol="moon", tooltip="切换主题",
+            command=self._on_toggle_theme, kind="toolbar", size=32)
+        self.btn_theme.pack(side="left", padx=(0, 2))
+        # 暂停 / 恢复（图标按钮）
+        self.btn_toggle_pause = IconButton(
+            buttons, symbol="pause", tooltip="暂停自动回复",
+            command=self._on_toggle_pause, kind="toolbar_warn", size=32)
+        self.btn_toggle_pause.pack(side="left", padx=(6, 0))
+        # 立即检查（闪电）
+        self.btn_force_check = IconButton(
+            buttons, symbol="bolt", tooltip="立即检查新消息",
+            command=self._on_force_check, kind="toolbar", size=32)
         self.btn_force_check.pack(side="left", padx=(6, 0))
-        self.btn_toggle_enabled = SmoothButton(
-            buttons, text="停用自动回复", command=self._on_toggle_enabled, kind="toolbar_warn")
+        # 启用/停用（电源）
+        self.btn_toggle_enabled = IconButton(
+            buttons, symbol="power", tooltip="停用自动回复",
+            command=self._on_toggle_enabled, kind="toolbar_warn", size=32)
         self.btn_toggle_enabled.pack(side="left", padx=(6, 0))
 
         self.status_info_label = tk.Label(
             bar,
             text="正在读取状态…",
             font=(family, 9),
-            foreground=TEXT_SUBTLE,
-            background=STATUS_BAR_BG,
+            foreground=C("DIM"),
+            background=_c("STATUS_BAR_BG"),
             anchor="w",
         )
         self.status_info_label.grid(row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(2, 2))
+        self._status_bar_widgets.append(self.status_info_label)
 
         self.status_error_label = tk.Label(
             bar,
             text="",
             font=(family, 9),
-            foreground=ERROR_COLOR,
-            background=STATUS_BAR_BG,
+            foreground=C("ERROR"),
+            background=_c("STATUS_BAR_BG"),
             anchor="w",
         )
         self.status_error_label.grid(row=3, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 8))
         self.status_error_label.grid_remove()
+        self._status_bar_widgets.append(self.status_error_label)
 
     # ---------------------------------------------------------------- Notebook
     def _build_notebook(self) -> None:
@@ -509,7 +635,7 @@ class SettingsApp:
 
         # ---- 顶部状态卡（hero）：左侧 4px 状态色竖条 + 状态大字 + 微信信息 + 最近回复
         hero_card, hero = make_card(page, padding=(0, 0), accent=False)
-        hero_card.grid(row=0, column=0, sticky="ew", padx=0, pady=(4, 10))
+        hero_card.grid(row=0, column=0, sticky="ew", padx=0, pady=(2, 6))
         hero.grid_columnconfigure(1, weight=1)
 
         self.ov_hero_accent = tk.Frame(hero, width=4, background=STATUS_COLOR_DISABLED)
@@ -550,9 +676,27 @@ class SettingsApp:
         )
         self.ov_last_label.grid(row=0, column=2, rowspan=2, sticky="e", padx=(16, 16), pady=(14, 14))
 
+        # ---- 每个微信账号单独的自动回复开关（多开时用）
+        # 放在 hero 正下方：默认 940x780 窗口首屏即可看到每个账号的运行/暂停状态，
+        # 不再被底部的日志区挤出可视范围（此前位于统计卡+按钮之后，账号行被裁掉）。
+        accounts_frame = ttk.LabelFrame(
+            page, text="各账号自动回复开关（可单独暂停某一个微信）", padding=(14, 4))
+        accounts_frame.grid(row=1, column=0, sticky="ew", padx=0, pady=(0, 6))
+        accounts_frame.grid_columnconfigure(0, weight=1)
+        self.ov_accounts_frame = accounts_frame
+        self.ov_accounts_hint = ttk.Label(
+            accounts_frame, text="尚未接入微信账号", foreground=HINT_COLOR)
+        self.ov_accounts_hint.grid(row=0, column=0, sticky="w")
+        self.ov_accounts_notice = ttk.Label(
+            accounts_frame, text="", foreground=_status_color_paused(),
+            wraplength=820, justify="left")
+        self.ov_accounts_notice.grid(row=0, column=0, sticky="w")
+        self.ov_accounts_notice.grid_remove()
+        self._account_rows: dict = {}
+
         # ---- 统计卡片行：白名单 / 待回复 / 监听群聊
         tiles = tk.Frame(page, background=ui_theme.BG)
-        tiles.grid(row=1, column=0, sticky="ew", padx=0, pady=(0, 10))
+        tiles.grid(row=2, column=0, sticky="ew", padx=0, pady=(0, 6))
         for col in range(3):
             tiles.grid_columnconfigure(col, weight=1, uniform="tile")
 
@@ -584,24 +728,13 @@ class SettingsApp:
 
         # ---- 操作按钮行
         actions = ttk.Frame(page)
-        actions.grid(row=2, column=0, sticky="w", padx=0, pady=(2, 0))
+        actions.grid(row=3, column=0, sticky="w", padx=0, pady=(2, 0))
         self.ov_btn_pause = SmoothButton(actions, text="暂停自动回复", command=self._on_toggle_pause)
         self.ov_btn_pause.pack(side="left")
         self.ov_btn_check = SmoothButton(actions, text="立即检查新消息", command=self._on_force_check)
         self.ov_btn_check.pack(side="left", padx=(8, 0))
         self.ov_btn_enabled = SmoothButton(actions, text="停用自动回复", command=self._on_toggle_enabled)
         self.ov_btn_enabled.pack(side="left", padx=(8, 0))
-
-        # ---- 每个微信账号单独的自动回复开关（多开时用）
-        accounts_frame = ttk.LabelFrame(
-            page, text="各账号自动回复开关（可单独暂停某一个微信）", padding=(14, 6))
-        accounts_frame.grid(row=3, column=0, sticky="ew", padx=0, pady=(14, 0))
-        accounts_frame.grid_columnconfigure(0, weight=1)
-        self.ov_accounts_frame = accounts_frame
-        self.ov_accounts_hint = ttk.Label(
-            accounts_frame, text="尚未接入微信账号", foreground=HINT_COLOR)
-        self.ov_accounts_hint.grid(row=0, column=0, sticky="w")
-        self._account_rows: dict = {}
 
         self.ov_error_label = ttk.Label(page, text="", foreground=ERROR_COLOR, wraplength=760, justify="left")
         self.ov_error_label.grid(row=4, column=0, sticky="w", padx=0, pady=(8, 0))
@@ -614,7 +747,8 @@ class SettingsApp:
             wraplength=820,
             justify="left",
         )
-        hint.grid(row=5, column=0, sticky="w", padx=0, pady=(12, 0))
+        hint.grid(row=5, column=0, sticky="w", padx=0, pady=(6, 0))
+        self.ov_hint_label = hint
 
     # ---------------------------------------------------------------- 页 2 白名单
     def _build_page_whitelist(self) -> None:
@@ -649,9 +783,13 @@ class SettingsApp:
         middle.grid(row=0, column=1, sticky="ns", padx=6)
         middle.grid_rowconfigure(0, weight=1)
         middle.grid_rowconfigure(3, weight=1)
-        self.btn_add_friend = SmoothButton(middle, text="添加 →", width=10, command=self._on_add_selected)
+        self.btn_add_friend = IconButton(
+            middle, symbol="arrow_right", tooltip="添加选中的好友到白名单",
+            command=self._on_add_selected, kind="accent", size=34)
         self.btn_add_friend.grid(row=1, column=0, pady=(4, 6))
-        self.btn_remove_friend = SmoothButton(middle, text="← 移除", width=10, command=self._on_remove_selected)
+        self.btn_remove_friend = IconButton(
+            middle, symbol="arrow_left", tooltip="从白名单移除选中的好友",
+            command=self._on_remove_selected, kind="ghost", size=34)
         self.btn_remove_friend.grid(row=2, column=0, pady=(0, 4))
 
         right_frame = ttk.LabelFrame(tree_area, text="白名单（只回复这些人）", padding=4)
@@ -689,6 +827,17 @@ class SettingsApp:
         tree.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
         return tree
+
+    # ---------------------------------------------------------------- 开关辅助
+    def _make_switch(
+        self,
+        parent: Any,
+        variable: tk.BooleanVar,
+        label: str,
+        command: Optional[Callable[[], None]] = None,
+    ) -> "_SwitchRow":
+        """创建「苹果开关 + 说明文字」行，返回一个可 .invoke()/.get() 的包装。"""
+        return _SwitchRow(parent, variable, label, command)
 
     # ---------------------------------------------------------------- 页 3 性格与格式
     def _build_page_persona(self) -> None:
@@ -742,9 +891,8 @@ class SettingsApp:
         )
         self.spin_max_chars.grid(row=0, column=1, sticky="w", pady=3)
         ttk.Label(fmt, text="允许表情符号：").grid(row=1, column=0, sticky="w", pady=3)
-        self.chk_allow_emoji = ttk.Checkbutton(
-            fmt, text="允许在回复里使用表情符号", variable=self.var_allow_emoji, command=self._mark_dirty
-        )
+        self.chk_allow_emoji = self._make_switch(
+            fmt, self.var_allow_emoji, "允许在回复里使用表情符号", self._mark_dirty)
         self.chk_allow_emoji.grid(row=1, column=1, sticky="w", pady=3)
         ttk.Label(fmt, text="拆分成几条气泡：").grid(row=2, column=0, sticky="w", pady=3)
         self.spin_max_bubbles = ttk.Spinbox(
@@ -803,12 +951,9 @@ class SettingsApp:
         )
         self.spin_resume_after.grid(row=1, column=1, sticky="w", pady=3)
         ttk.Label(control, text="手动回复后暂停对该好友的自动回复：").grid(row=2, column=0, sticky="w", pady=3)
-        self.chk_manual_takeover = ttk.Checkbutton(
-            control,
-            text="开启（你自己回复后，插件这段时间内不接管该好友）",
-            variable=self.var_manual_takeover,
-            command=self._mark_dirty,
-        )
+        self.chk_manual_takeover = self._make_switch(
+            control, self.var_manual_takeover,
+            "开启（你自己回复后，插件这段时间内不接管该好友）", self._mark_dirty)
         self.chk_manual_takeover.grid(row=2, column=1, sticky="w", pady=3)
         ttk.Label(control, text="接管分钟数：").grid(row=3, column=0, sticky="w", pady=3)
         self.spin_takeover_minutes = ttk.Spinbox(
@@ -846,9 +991,8 @@ class SettingsApp:
         key_row.grid_columnconfigure(0, weight=1)
         self.entry_api_key = ttk.Entry(key_row, textvariable=self.var_api_key, width=60, show="*")
         self.entry_api_key.grid(row=0, column=0, sticky="ew")
-        self.chk_show_key = ttk.Checkbutton(
-            key_row, text="显示", variable=self.var_show_key, command=self._on_toggle_key_visible
-        )
+        self.chk_show_key = self._make_switch(
+            key_row, self.var_show_key, "显示", self._on_toggle_key_visible)
         self.chk_show_key.grid(row=0, column=1, sticky="w", padx=(8, 0))
 
         ttk.Label(frame, text="模型：").grid(row=2, column=0, sticky="w", pady=3)
@@ -941,25 +1085,44 @@ class SettingsApp:
         )
         self.spin_context_messages.grid(row=1, column=1, sticky="w", pady=3)
 
-        options = ttk.Frame(body)
-        options.grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
-        self.chk_only_text = ttk.Checkbutton(
-            options, text="只回复文本消息", variable=self.var_only_text, command=self._mark_dirty
-        )
-        self.chk_only_text.pack(side="left")
-        self.chk_skip_startup_backlog = ttk.Checkbutton(
-            options,
-            text="启动时跳过历史消息",
-            variable=self.var_skip_startup_backlog,
+        stickers = ttk.LabelFrame(body, text="本地表情包（直接发图片）", padding=(12, 8))
+        stickers.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        stickers.grid_columnconfigure(1, weight=1)
+        self.chk_stickers = self._make_switch(
+            stickers, self.var_stickers_enabled,
+            "文字回复后，按语境从「表情包」文件夹搭一张图片直接发送", self._mark_dirty)
+        self.chk_stickers.grid(row=0, column=0, columnspan=3, sticky="w", pady=3)
+        ttk.Label(stickers, text="触发概率(%)：").grid(row=1, column=0, sticky="w", pady=3)
+        self.spin_sticker_chance = ttk.Spinbox(
+            stickers, from_=0, to=100, increment=10,
+            textvariable=self.var_sticker_chance, width=8,
             command=self._mark_dirty,
         )
+        self.spin_sticker_chance.grid(row=1, column=1, sticky="w", pady=3)
+        ttk.Button(
+            stickers, text="打开表情包文件夹",
+            command=self._open_sticker_folder,
+        ).grid(row=1, column=2, sticky="e", pady=3)
+        ttk.Label(
+            stickers,
+            text="图片放在程序目录的「表情包」文件夹（支持 jpg/png/webp/gif）。概率命中后，"
+                 "再由大模型从文件夹里挑一张最贴合语境的直接发出去（宁缺毋滥，最多一张）；"
+                 "拿不准或发送失败时只保留文字回复。",
+            foreground=HINT_COLOR,
+            wraplength=780,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        options = ttk.Frame(body)
+        options.grid(row=5, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        self.chk_only_text = self._make_switch(
+            options, self.var_only_text, "只回复文本消息", self._mark_dirty)
+        self.chk_only_text.pack(side="left")
+        self.chk_skip_startup_backlog = self._make_switch(
+            options, self.var_skip_startup_backlog, "启动时跳过历史消息", self._mark_dirty)
         self.chk_skip_startup_backlog.pack(side="left", padx=(18, 0))
-        self.chk_test_mode = ttk.Checkbutton(
-            options,
-            text="测试模式",
-            variable=self.var_test_mode,
-            command=self._on_test_mode_toggled,
-        )
+        self.chk_test_mode = self._make_switch(
+            options, self.var_test_mode, "测试模式", self._on_test_mode_toggled)
         self.chk_test_mode.pack(side="left", padx=(18, 0))
 
         self.lbl_test_mode_hint = ttk.Label(
@@ -971,14 +1134,14 @@ class SettingsApp:
             wraplength=780,
             justify="left",
         )
-        self.lbl_test_mode_hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.lbl_test_mode_hint.grid(row=6, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.lbl_test_mode_hint.grid_remove()
 
         ttk.Label(
             body,
             text="说明：延迟值支持小数；修改后需要点「保存并应用」才会生效。",
             foreground=HINT_COLOR,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
     # ---------------------------------------------------------------- 页 7 待办
     def _build_page_todo(self) -> None:
@@ -988,13 +1151,11 @@ class SettingsApp:
         # ---- 工具栏：启用 / 用大模型判断 / 刷新 / 计数
         toolbar = ttk.Frame(body)
         toolbar.grid(row=0, column=0, sticky="ew")
-        self.chk_todo_enabled = ttk.Checkbutton(
-            toolbar, text="启用待办提取", variable=self.var_todo_enabled, command=self._mark_dirty
-        )
+        self.chk_todo_enabled = self._make_switch(
+            toolbar, self.var_todo_enabled, "启用待办提取", self._mark_dirty)
         self.chk_todo_enabled.pack(side="left")
-        self.chk_todo_use_llm = ttk.Checkbutton(
-            toolbar, text="用大模型判断", variable=self.var_todo_use_llm, command=self._mark_dirty
-        )
+        self.chk_todo_use_llm = self._make_switch(
+            toolbar, self.var_todo_use_llm, "用大模型判断", self._mark_dirty)
         self.chk_todo_use_llm.pack(side="left", padx=(10, 0))
         ttk.Label(toolbar, text="关闭则只用本地规则判断", foreground=HINT_COLOR).pack(
             side="left", padx=(4, 0)
@@ -1108,13 +1269,13 @@ class SettingsApp:
         middle_frame.grid(row=0, column=1, sticky="ns", padx=6)
         middle_frame.grid_rowconfigure(0, weight=1)
         middle_frame.grid_rowconfigure(3, weight=1)
-        self.btn_add_group = SmoothButton(
-            middle_frame, text="添加 →", width=10, command=self._on_add_group_selected
-        )
+        self.btn_add_group = IconButton(
+            middle_frame, symbol="arrow_right", tooltip="添加选中的群到监听白名单",
+            command=self._on_add_group_selected, kind="accent", size=34)
         self.btn_add_group.grid(row=1, column=0, pady=(4, 6))
-        self.btn_remove_group = SmoothButton(
-            middle_frame, text="← 移除", width=10, command=self._on_remove_group_selected
-        )
+        self.btn_remove_group = IconButton(
+            middle_frame, symbol="arrow_left", tooltip="从监听白名单移除选中的群",
+            command=self._on_remove_group_selected, kind="ghost", size=34)
         self.btn_remove_group.grid(row=2, column=0, pady=(0, 4))
 
         right_frame = ttk.LabelFrame(tree_area, text="已监听的群", padding=4)
@@ -1186,7 +1347,9 @@ class SettingsApp:
         header = ttk.Frame(wrap)
         header.grid(row=0, column=0, sticky="ew")
         ttk.Label(header, text="运行日志", font=(family, 9, "bold")).pack(side="left")
-        self.btn_toggle_log = SmoothButton(header, text="收起日志", width=9, command=self._toggle_log)
+        self.btn_toggle_log = SmoothButton(
+            header, text="展开日志" if self._log_collapsed else "收起日志",
+            width=9, command=self._toggle_log)
         self.btn_toggle_log.pack(side="right")
         ttk.Label(
             header,
@@ -1224,6 +1387,8 @@ class SettingsApp:
         self.log_text.tag_configure("ERROR", foreground=ERROR_COLOR)
         self.log_text.tag_configure("WARNING", foreground=WARN_COLOR)
         self.log_text.tag_configure("INFO", foreground="#AEB8C6")
+        if self._log_collapsed:
+            self.log_body.grid_remove()
 
     # ---------------------------------------------------------------- 底部按钮条
     def _build_bottom_bar(self) -> None:
@@ -1239,14 +1404,24 @@ class SettingsApp:
         buttons = ttk.Frame(bar)
         buttons.grid(row=0, column=1, sticky="e")
 
-        self.btn_quit = SmoothButton(buttons, text="退出程序", command=self.quit_app)
-        self.btn_quit.pack(side="right", padx=(6, 0))
-        self.btn_open_logs = SmoothButton(buttons, text="打开日志文件夹", command=self._open_log_folder)
-        self.btn_open_logs.pack(side="right", padx=(6, 0))
-        self.btn_open_config = SmoothButton(buttons, text="打开配置文件夹", command=self._open_config_folder)
-        self.btn_open_config.pack(side="right", padx=(6, 0))
-        self.btn_reload = SmoothButton(buttons, text="重新载入", command=self._on_reload)
-        self.btn_reload.pack(side="right", padx=(6, 0))
+        # 次要操作图形化（图标按钮 + tooltip）
+        self.btn_quit = IconButton(
+            buttons, symbol="logout", tooltip="退出程序",
+            command=self.quit_app, kind="danger", size=32)
+        self.btn_quit.pack(side="right", padx=(8, 0))
+        self.btn_open_logs = IconButton(
+            buttons, symbol="doc", tooltip="打开日志文件夹",
+            command=self._open_log_folder, kind="ghost", size=32)
+        self.btn_open_logs.pack(side="right", padx=(4, 0))
+        self.btn_open_config = IconButton(
+            buttons, symbol="folder", tooltip="打开配置文件夹",
+            command=self._open_config_folder, kind="ghost", size=32)
+        self.btn_open_config.pack(side="right", padx=(4, 0))
+        self.btn_reload = IconButton(
+            buttons, symbol="refresh", tooltip="重新载入配置",
+            command=self._on_reload, kind="ghost", size=32)
+        self.btn_reload.pack(side="right", padx=(4, 0))
+        # 主操作：保存并应用（iOS 蓝实底文字按钮）
         self.btn_save = SmoothButton(
             buttons,
             text="保存并应用",
@@ -1256,7 +1431,7 @@ class SettingsApp:
             padx=18,
             pady=5,
         )
-        self.btn_save.pack(side="right")
+        self.btn_save.pack(side="right", padx=(12, 0))
 
     # ==================================================================
     # 表单加载 / 收集
@@ -1334,6 +1509,16 @@ class SettingsApp:
             self.var_skip_startup_backlog.set(bool(reply.get("skip_startup_backlog", True)))
             self.var_test_mode.set(bool(reply.get("test_mode", False)))
             self._update_test_mode_hint()
+
+            stickers = merged.get("stickers") or {}
+            if not isinstance(stickers, dict):
+                stickers = {}
+            self.var_stickers_enabled.set(bool(stickers.get("enabled", True)))
+            try:
+                chance_percent = int(round(float(stickers.get("chance", 0.7) or 0) * 100))
+            except (TypeError, ValueError):
+                chance_percent = 70
+            self.var_sticker_chance.set(str(max(0, min(100, chance_percent))))
 
             whitelist = merged.get("whitelist") or {}
             friends = whitelist.get("friends") if isinstance(whitelist, dict) else {}
@@ -1576,7 +1761,8 @@ class SettingsApp:
     def _update_status_widgets(self, status: Dict[str, Any]) -> None:
         if not isinstance(status, dict):
             return
-        paused = bool(status.get("paused"))
+        global_paused = bool(status.get("paused"))
+        paused = global_paused
         enabled = bool(status.get("enabled", True))
         running = bool(status.get("running", False))
         wechat_ok = bool(status.get("wechat_ok", False))
@@ -1584,24 +1770,33 @@ class SettingsApp:
         wechat_error = str(status.get("wechat_error") or "").strip()
         reason = self._pause_reason_text(status)
         resume_seconds = self._to_int(status.get("resume_in_seconds"), 0)
+        accounts_raw = status.get("accounts")
+        accounts = accounts_raw if isinstance(accounts_raw, list) else []
+        # 实际生效的暂停类型：全局暂停，或后台仍在跑但所有已连接账号都被单独暂停。
+        kind = pause_kind(status)
+        effective_paused = kind != ""
 
-        if paused:
+        if global_paused:
             big_text = "● 已暂停（{}）".format(reason)
-            big_color = STATUS_COLOR_PAUSED
+            big_color = _status_color_paused()
             if resume_seconds > 0:
                 if resume_seconds >= 60:
                     big_text += "，约 {} 分钟后自动恢复".format(max(1, resume_seconds // 60))
                 else:
                     big_text += "，{} 秒后自动恢复".format(resume_seconds)
+        elif kind == PAUSE_KIND_ALL_ACCOUNTS:
+            # 后台线程仍在运行，但没有任何账号会回复：不能继续显示绿色的「运行中」。
+            big_text = "● 已暂停（全部账号单独暂停）"
+            big_color = _status_color_paused()
         elif not enabled:
             big_text = "● 未启用"
-            big_color = STATUS_COLOR_DISABLED
+            big_color = _status_color_disabled()
         elif running:
             big_text = "● 运行中"
-            big_color = STATUS_COLOR_RUNNING
+            big_color = _status_color_running()
         else:
             big_text = "● 未运行"
-            big_color = STATUS_COLOR_DISABLED
+            big_color = _status_color_disabled()
 
         self._set_text(self.status_big_label, big_text)
         self._set_text(self.ov_big_label, big_text)
@@ -1616,8 +1811,6 @@ class SettingsApp:
             pass
 
         # 多账号（微信多开）时显示「已接入 N 个账号（昵称列表）」
-        accounts_raw = status.get("accounts")
-        accounts = accounts_raw if isinstance(accounts_raw, list) else []
         labels: List[str] = []
         for item in accounts:
             if isinstance(item, dict):
@@ -1650,14 +1843,17 @@ class SettingsApp:
         last_full = self._last_reply_summary(status, short=False)
 
         # 顶部状态条只有一行，文案尽量短，避免在最小窗口宽度下被裁掉。
-        info_line = "  |  ".join(
-            [
-                wechat_short,
-                "白名单 {} 人".format(whitelist_count),
-                "待回复 {}".format(pending_count),
-                "最近回复 " + last_short,
-            ]
-        )
+        info_parts = [wechat_short]
+        paused_acc_count = accounts_paused_count(status)
+        if paused_acc_count > 0 and not global_paused and enabled and running:
+            # 部分账号被单独暂停时，顶部一行也要能看出来（「运行中」仍成立）。
+            info_parts.append("已暂停 {} 个账号".format(paused_acc_count))
+        info_parts.extend([
+            "白名单 {} 人".format(whitelist_count),
+            "待回复 {}".format(pending_count),
+            "最近回复 " + last_short,
+        ])
+        info_line = "  |  ".join(info_parts)
         self._set_text(self.status_info_label, info_line)
 
         self._set_text(self.ov_wechat_label, wechat_text)
@@ -1689,19 +1885,32 @@ class SettingsApp:
             except tk.TclError:
                 pass
 
-        pause_text = "恢复自动回复" if paused else "暂停自动回复"
-        for button in (self.btn_toggle_pause, self.ov_btn_pause):
-            self._set_text(button, pause_text)
+        pause_text = pause_button_text(status)
+        # 顶部图标按钮：切图标 + tooltip；概览页文字按钮：切文字
+        try:
+            self.btn_toggle_pause.set_symbol("play" if effective_paused else "pause")
+            self.btn_toggle_pause.set_tooltip(pause_text)
+        except (tk.TclError, AttributeError):
+            self._set_text(self.btn_toggle_pause, pause_text)
+        self._set_text(self.ov_btn_pause, pause_text)
+
         enabled_text = "停用自动回复" if enabled else "启用自动回复"
-        for button in (self.btn_toggle_enabled, self.ov_btn_enabled):
-            self._set_text(button, enabled_text)
+        try:
+            self.btn_toggle_enabled.set_symbol("power" if enabled else "power")
+            self.btn_toggle_enabled.set_tooltip(enabled_text)
+        except (tk.TclError, AttributeError):
+            self._set_text(self.btn_toggle_enabled, enabled_text)
+        self._set_text(self.ov_btn_enabled, enabled_text)
 
         # 各账号单独开关（多开时每个微信一行）
-        self._sync_account_switches(accounts, paused=paused, enabled=enabled)
+        self._sync_account_switches(
+            accounts, paused=global_paused, enabled=enabled,
+            all_accounts_paused=(kind == PAUSE_KIND_ALL_ACCOUNTS))
 
     def _sync_account_switches(self, accounts: List[Dict[str, Any]],
                                paused: bool = False,
-                               enabled: bool = True) -> None:
+                               enabled: bool = True,
+                               all_accounts_paused: bool = False) -> None:
         """按状态里的账号列表，动态生成「每个账号一行 + 暂停/恢复按钮」。"""
         frame = getattr(self, "ov_accounts_frame", None)
         if frame is None:
@@ -1710,7 +1919,8 @@ class SettingsApp:
         if rows is None:
             rows = self._account_rows = {}
         seen = set()
-        row_index = 0
+        # row 0 留给「全部账号单独暂停」的提示条 / 空状态提示。
+        row_index = 1
         for acc in accounts or []:
             if not isinstance(acc, dict):
                 continue
@@ -1730,7 +1940,7 @@ class SettingsApp:
                 button.grid(row=0, column=1, sticky="e")
                 info = {"frame": holder, "label": label, "button": button}
                 rows[account] = info
-            info["frame"].grid(row=row_index, column=0, sticky="ew", pady=2)
+            info["frame"].grid(row=row_index, column=0, sticky="ew", pady=1)
             row_index += 1
 
             nickname = str(acc.get("nickname") or acc.get("account") or "")
@@ -1767,9 +1977,36 @@ class SettingsApp:
             rows.pop(account, None)
 
         hint = getattr(self, "ov_accounts_hint", None)
+        notice = getattr(self, "ov_accounts_notice", None)
+        show_all_paused_notice = bool(all_accounts_paused and not paused and seen)
+        if notice is not None:
+            try:
+                if show_all_paused_notice:
+                    connected = [a for a in (accounts or []) if isinstance(a, dict)
+                                 and a.get("account") and a.get("connected", True)]
+                    self._set_text(
+                        notice,
+                        "⚠ 已连接的 {} 个账号全部被单独暂停，自动回复不会生效；"
+                        "点「恢复自动回复」一键恢复。".format(len(connected)),
+                    )
+                    notice.grid()
+                else:
+                    notice.grid_remove()
+            except tk.TclError:
+                pass
+        # 全账号暂停提示占用一行时，暂时收起底部通用提示，避免在默认窗口高度下被日志栏裁切。
+        bottom_hint = getattr(self, "ov_hint_label", None)
+        if bottom_hint is not None:
+            try:
+                if show_all_paused_notice:
+                    bottom_hint.grid_remove()
+                else:
+                    bottom_hint.grid()
+            except tk.TclError:
+                pass
         if hint is not None:
             try:
-                if seen:
+                if seen or show_all_paused_notice:
                     hint.grid_remove()
                 else:
                     hint.grid()
@@ -1921,10 +2158,25 @@ class SettingsApp:
     # ==================================================================
     def _on_toggle_pause(self) -> None:
         status = self._safe_status() or self._status
+        kind = pause_kind(status)
         try:
-            if status.get("paused"):
+            if kind == PAUSE_KIND_GLOBAL:
                 self.controller.resume()
-                self._footer("已恢复自动回复")
+                # 全局暂停期间若所有已连接账号也都被单独暂停，仅清全局开关仍然不会回复；
+                # 这种情况一并恢复账号，确保「恢复自动回复」真的生效。
+                if all_connected_accounts_paused(status):
+                    for acc in connected_accounts(status):
+                        if acc.get("paused"):
+                            self.controller.resume_account(acc.get("account"))
+                    self._footer("已恢复自动回复（全部账号已恢复）")
+                else:
+                    self._footer("已恢复自动回复")
+            elif kind == PAUSE_KIND_ALL_ACCOUNTS:
+                # 后台线程没有全局暂停；逐个恢复被单独暂停的已连接账号。
+                for acc in connected_accounts(status):
+                    if acc.get("paused"):
+                        self.controller.resume_account(acc.get("account"))
+                self._footer("已恢复全部账号的自动回复")
             else:
                 self.controller.pause("手动暂停")
                 self._footer("已暂停自动回复")
@@ -1952,6 +2204,68 @@ class SettingsApp:
             return
         self._footer("已启用自动回复" if not enabled else "已停用自动回复")
         self._refresh_soon()
+
+    def _on_toggle_theme(self) -> None:
+        """切换深色/浅色主题，并持久化到 config 的 app.theme。"""
+        new_mode = switch_theme(self.root, family=self._font_family)
+        # 更新主题按钮图标（太阳=当前浅色，月亮=当前深色）
+        try:
+            self.btn_theme.set_symbol("sun" if new_mode == "light" else "moon")
+        except (tk.TclError, AttributeError):
+            pass
+        # Windows 标题栏跟随主题
+        try:
+            set_titlebar_mode(self.root, dark=(new_mode == "dark"))
+        except Exception:
+            pass
+        # 树表 tag 颜色刷新
+        for attr in ("tv_all", "tv_white", "tv_todos", "tv_groups_all", "tv_groups_watched"):
+            tree = getattr(self, attr, None)
+            if tree is not None:
+                try:
+                    ui_theme.refresh_tree_theme(tree)
+                except Exception:
+                    pass
+        # 状态条背景/文字跟随
+        self._refresh_status_bar_theme()
+        # 保存主题偏好（写回 config，重启后保持）
+        try:
+            cfg = self._read_config()
+            app_cfg = cfg.get("app") if isinstance(cfg.get("app"), dict) else {}
+            app_cfg = dict(app_cfg)
+            app_cfg["theme"] = new_mode
+            cfg["app"] = app_cfg
+            self.controller.apply_config(cfg)
+        except Exception:
+            LOG.debug("保存主题偏好失败", exc_info=True)
+        self._footer("已切换到{}主题".format("浅色" if new_mode == "light" else "深色"))
+        self._refresh_now()
+
+    def _refresh_status_bar_theme(self) -> None:
+        """主题切换后重染状态条背景与文字色（递归处理内部 frame/label）。"""
+        bg = _c("STATUS_BAR_BG")
+        try:
+            self.status_bar.configure(background=bg)
+            # 递归把状态条内部所有 tk.Frame / tk.Label 染回状态条底色
+            stack = [self.status_bar]
+            while stack:
+                widget = stack.pop()
+                try:
+                    children = widget.winfo_children()
+                except tk.TclError:
+                    continue
+                stack.extend(children)
+                try:
+                    if isinstance(widget, tk.Frame):
+                        widget.configure(background=bg)
+                    elif isinstance(widget, tk.Label):
+                        widget.configure(background=bg)
+                except tk.TclError:
+                    pass
+            if hasattr(self, "_accent_line"):
+                self._accent_line.configure(background=_c("ACCENT"))
+        except tk.TclError:
+            pass
 
     def _on_toggle_account(self, account: str) -> None:
         """单独暂停/恢复某个微信账号的自动回复。"""
@@ -1981,6 +2295,17 @@ class SettingsApp:
             messagebox.showerror("打开失败", "无法打开配置文件夹：{}".format(exc), parent=self.root)
             return
         self._footer("已打开配置文件夹")
+
+    def _open_sticker_folder(self) -> None:
+        try:
+            folder = app_paths.STICKER_DIR
+            if not folder.is_dir():
+                folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("打开失败", "无法打开表情包文件夹：{}".format(exc), parent=self.root)
+            return
+        self._footer("已打开表情包文件夹")
 
     def _open_log_folder(self) -> None:
         try:
@@ -2866,6 +3191,7 @@ class SettingsApp:
             "whitelist",
             "control",
             "reply",
+            "stickers",
             "todo",
         ):
             if not isinstance(cfg.get(section), dict):
@@ -2884,7 +3210,7 @@ class SettingsApp:
         fmt = cfg["format"]
         fmt.update(
             {
-                "max_chars": self._read_int(self.var_max_chars, "每条最多字数", 1, 2000, errors, default=120),
+                "max_chars": self._read_int(self.var_max_chars, "每条最多字数", 1, 2000, errors, default=50),
                 "allow_emoji": bool(self.var_allow_emoji.get()),
                 "max_bubbles": self._read_int(self.var_max_bubbles, "拆分成几条气泡", 1, 6, errors, default=1),
                 "style_hint": str(self.var_style_hint.get() or "").strip(),
@@ -2979,6 +3305,13 @@ class SettingsApp:
             "only_text": bool(self.var_only_text.get()),
             "skip_startup_backlog": bool(self.var_skip_startup_backlog.get()),
             "test_mode": bool(self.var_test_mode.get()),
+        }
+        sticker_chance_percent = self._read_float(
+            self.var_sticker_chance, "表情包触发概率(%)", 0.0, 100.0,
+            errors, default=70.0)
+        cfg["stickers"] = {
+            "enabled": bool(self.var_stickers_enabled.get()),
+            "chance": round(sticker_chance_percent / 100.0, 4),
         }
         return cfg, errors
 
